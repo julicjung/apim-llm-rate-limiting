@@ -1,0 +1,92 @@
+<policies>
+	<inbound>
+		<base />
+		<!-- Validate Azure AD Token with required claims -->
+		<validate-azure-ad-token tenant-id="{{TENANT_ID}}" header-name="Authorization">
+			<audiences>
+				<audience>{{AUDIENCE_URI}}</audience>
+			</audiences>
+		</validate-azure-ad-token>
+		<!-- Check for high-QoS role and Service Principal info from JWT token -->
+		<set-variable name="llmQos" value="@{
+            var authHeader = context.Request.Headers.GetValueOrDefault(&quot;Authorization&quot;, &quot;&quot;);
+            if (string.IsNullOrEmpty(authHeader) || !authHeader.StartsWith(&quot;Bearer &quot;)) {
+                return &quot;low&quot;;
+            }
+            
+            try {
+                var jwt = authHeader.Substring(7).AsJwt();
+                var roles = jwt.Claims.GetValueOrDefault(&quot;roles&quot;, &quot;&quot;);
+                
+                // Check if the high-QoS role is present
+                if (!string.IsNullOrEmpty(roles) &amp;&amp; roles.Contains(&quot;{{HIGH_QOS_ROLE_ID}}&quot;)) {
+                    return &quot;high&quot;;
+                }
+                
+                return &quot;low&quot;;
+            }
+            catch {
+                return &quot;low&quot;;
+            }
+        }" />
+		<set-variable name="servicePrincipalName" value="@{
+            var authHeader = context.Request.Headers.GetValueOrDefault(&quot;Authorization&quot;, &quot;&quot;);
+            if (string.IsNullOrEmpty(authHeader) || !authHeader.StartsWith(&quot;Bearer &quot;)) {
+                return &quot;unknown&quot;;
+        }
+            
+            try {
+                var jwt = authHeader.Substring(7).AsJwt();
+                // Try to get service principal name from various possible claims
+                var appDisplayName = jwt.Claims.GetValueOrDefault(&quot;app_displayname&quot;, &quot;&quot;);
+                if (!string.IsNullOrEmpty(appDisplayName)) { 
+                    return appDisplayName; 
+                }
+                
+                var appId = jwt.Claims.GetValueOrDefault(&quot;appid&quot;, &quot;&quot;);
+                if (!string.IsNullOrEmpty(appId)) { 
+                    return appId; 
+                }
+
+                return &quot;unknown&quot;;
+            }
+            catch {
+                return &quot;unknown&quot;;
+            }
+        }" />
+		<!-- Choose backend and apply policies based on LLM QoS claim -->
+		<choose>
+			<when condition="@((string)context.Variables[&quot;llmQos&quot;] == &quot;high&quot;)">
+				<!-- High QoS: Apply token rate limiting (1000 tokens per minute per service principal) -->
+				<llm-token-limit tokens-per-minute="1000" counter-key="@((string)context.Variables[&quot;servicePrincipalName&quot;])" remaining-tokens-header-name="X-Remaining-Tokens" estimate-prompt-tokens="true" />
+				<llm-emit-token-metric namespace="{{METRICS_NAMESPACE}}">
+					<dimension name="llm-qos" value="high" />
+					<dimension name="service-principal" value="@((string)context.Variables[&quot;servicePrincipalName&quot;])" />
+					<!-- Example of reporting an additional dimension for high QoS -->
+                    <dimension name="api-name" value="@(context.Api.Name)" />
+				</llm-emit-token-metric>
+				<!-- Set backend service for high QoS - this would be a load-balanced backend with circuit breaker -->
+				<set-backend-service backend-id="{{HIGH_QOS_BACKEND_ID}}" />
+			</when>
+			<otherwise>
+				<!-- Low QoS: Apply global token rate limiting (100 tokens per minute across all callers) -->
+				<llm-token-limit tokens-per-minute="100" counter-key="low-qos-limit" estimate-prompt-tokens="false" remaining-tokens-header-name="X-Remaining-Tokens" />
+				<llm-emit-token-metric namespace="{{METRICS_NAMESPACE}}">
+					<dimension name="llm-qos" value="low" />
+					<dimension name="service-principal" value="@((string)context.Variables[&quot;servicePrincipalName&quot;])" />
+				</llm-emit-token-metric>
+				<!-- Set backend service for low QoS - this would be a single region backend with lower capacity -->
+				<set-backend-service backend-id="{{LOW_QOS_BACKEND_ID}}" />
+			</otherwise>
+		</choose>
+	</inbound>
+	<backend>
+		<base />
+	</backend>
+	<outbound>
+		<base />
+	</outbound>
+	<on-error>
+		<base />
+	</on-error>
+</policies>
